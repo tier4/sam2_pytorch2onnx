@@ -1,0 +1,208 @@
+import argparse
+import torch
+from torch import nn
+from typing import Optional, Tuple, Any
+from sam2.modeling.sam2_base import SAM2Base
+from sam2.build_sam import build_sam2
+import os
+
+class SAM2ImageEncoder(nn.Module):
+    def __init__(self, sam_model: SAM2Base) -> None:
+        super().__init__()
+        self.model = sam_model
+        self.image_encoder = sam_model.image_encoder
+        self.no_mem_embed = sam_model.no_mem_embed 
+
+    def forward(self, x: torch.Tensor) -> tuple[Any, Any, Any]:
+        backbone_out = self.image_encoder(x)
+        backbone_out["backbone_fpn"][0] = self.model.sam_mask_decoder.conv_s0(
+            backbone_out["backbone_fpn"][0]
+        )
+        backbone_out["backbone_fpn"][1] = self.model.sam_mask_decoder.conv_s1(
+            backbone_out["backbone_fpn"][1]
+        )
+
+        feature_maps = backbone_out["backbone_fpn"][-self.model.num_feature_levels:]
+        vision_pos_embeds = backbone_out["vision_pos_enc"][-self.model.num_feature_levels:]
+
+        feat_sizes = [(x.shape[-2], x.shape[-1]) for x in vision_pos_embeds]
+
+        vision_feats = [x.flatten(2).permute(2, 0, 1) for x in feature_maps]
+        vision_pos_embeds = [x.flatten(2).permute(2, 0, 1) for x in vision_pos_embeds]
+
+        vision_feats[-1] = vision_feats[-1] + self.no_mem_embed
+
+        feats = [feat.permute(1, 2, 0).reshape(x.shape[0], -1, *feat_size)
+                 for feat, feat_size in zip(vision_feats[::-1], feat_sizes[::-1])][::-1]
+
+        return feats[0], feats[1], feats[2]
+
+class SAM2ImageDecoder(nn.Module):
+    def __init__(
+            self,
+            sam_model: SAM2Base,
+            multimask_output: bool
+    ) -> None:
+        super().__init__()
+        self.mask_decoder = sam_model.sam_mask_decoder
+        self.prompt_encoder = sam_model.sam_prompt_encoder
+        self.model = sam_model
+        self.multimask_output = multimask_output
+
+    @torch.no_grad()
+    def forward(
+            self,
+            image_embed: torch.Tensor,
+            high_res_feats_0: torch.Tensor,
+            high_res_feats_1: torch.Tensor,
+            point_coords: torch.Tensor,
+            point_labels: torch.Tensor,
+            mask_input: torch.Tensor,
+            has_mask_input: torch.Tensor,
+    ):
+        sparse_embedding = self._embed_points(point_coords, point_labels)
+        self.sparse_embedding = sparse_embedding
+        dense_embedding = self._embed_masks(mask_input, has_mask_input)
+
+        high_res_feats = [high_res_feats_0, high_res_feats_1]
+
+        masks, iou_predictions, _, _ = self.mask_decoder.predict_masks(
+            image_embeddings=image_embed,
+            image_pe=self.prompt_encoder.get_dense_pe(),
+            sparse_prompt_embeddings=sparse_embedding,
+            dense_prompt_embeddings=dense_embedding,
+            repeat_image=True,
+            high_res_features=high_res_feats,
+        )
+
+        if self.multimask_output:
+            masks = masks[:, 1:, :, :]
+            iou_predictions = iou_predictions[:, 1:]
+        else:
+            masks, iou_predictions = self.mask_decoder._dynamic_multimask_via_stability(masks, iou_predictions)
+
+        return masks, iou_predictions
+
+    def _embed_points(self, point_coords: torch.Tensor, point_labels: torch.Tensor) -> torch.Tensor:
+        point_coords = point_coords + 0.5
+
+        padding_point = torch.zeros((point_coords.shape[0], 1, 2), device=point_coords.device)
+        padding_label = -torch.ones((point_labels.shape[0], 1), device=point_labels.device)
+        point_coords = torch.cat([point_coords, padding_point], dim=1)
+        point_labels = torch.cat([point_labels, padding_label], dim=1)
+
+        point_coords[:, :, 0] = point_coords[:, :, 0] / self.model.image_size
+        point_coords[:, :, 1] = point_coords[:, :, 1] / self.model.image_size
+
+        point_embedding = self.prompt_encoder.pe_layer._pe_encoding(point_coords)
+        point_labels = point_labels.unsqueeze(-1).expand_as(point_embedding)
+
+        point_embedding = point_embedding * (point_labels != -1)
+        point_embedding = point_embedding + self.prompt_encoder.not_a_point_embed.weight * (
+                point_labels == -1
+        )
+
+        for i in range(self.prompt_encoder.num_point_embeddings):
+            point_embedding = point_embedding + self.prompt_encoder.point_embeddings[i].weight * (point_labels == i)
+
+        return point_embedding
+
+    def _embed_masks(self, input_mask: torch.Tensor, has_mask_input: torch.Tensor) -> torch.Tensor:
+        mask_embedding = has_mask_input * self.prompt_encoder.mask_downscaling(input_mask)
+        mask_embedding = mask_embedding + (
+                1 - has_mask_input
+        ) * self.prompt_encoder.no_mask_embed.weight.reshape(1, -1, 1, 1)
+        return mask_embedding
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Export SAM2 model to ONNX format')
+    parser.add_argument('model_type', type=str,
+                      choices=['sam2.1_hiera_tiny', 'sam2.1_hiera_small', 
+                              'sam2.1_hiera_large', 'sam2.1_hiera_base_plus'],
+                      help='Type of SAM2 model to export')
+    parser.add_argument('checkpoint', type=str,
+                      help='Path to the model checkpoint')
+    parser.add_argument('--output-dir', type=str, default='./output',
+                      help='Directory to save exported ONNX models (default: ./output)')
+    return parser.parse_args()
+
+def get_model_config(model_type):
+    if model_type == "sam2.1_hiera_tiny":
+        return "configs/sam2.1/sam2.1_hiera_t.yaml"
+    elif model_type == "sam2.1_hiera_small":
+        return "configs/sam2.1/sam2.1_hiera_s.yaml"
+    elif model_type == "sam2.1_hiera_base_plus":
+        return "configs/sam2.1/sam2.1_hiera_b+.yaml"
+    else:
+        return "configs/sam2.1/sam2.1_hiera_l.yaml"
+
+def main():
+    args = parse_args()
+    
+    # Create output directory if it doesn't exist
+    os.makedirs(args.output_dir, exist_ok=True)
+    
+    # Load model
+    model_cfg = get_model_config(args.model_type)
+    print(f"Loading model from config: {model_cfg}")
+    print(f"Using checkpoint: {args.checkpoint}")
+    
+    sam2_model = build_sam2(model_cfg, args.checkpoint, device="cpu")
+    
+    # Export encoder
+    print("\nExporting encoder...")
+    img = torch.randn(1, 3, 1024, 1024).cpu()
+    sam2_encoder = SAM2ImageEncoder(sam2_model).cpu()
+    
+    torch.onnx.export(sam2_encoder,
+                     img,
+                     f"{args.output_dir}/{args.model_type}_encoder.onnx",
+                     export_params=True,
+                     opset_version=17,
+                     do_constant_folding=True,
+                     input_names=['image'],
+                     output_names=['high_res_feats_0', 'high_res_feats_1', 'image_embed'],
+                     dynamic_axes={
+                         "image": {0: "batch_size"},
+                         "high_res_feats_0": {0: "batch_size"},
+                         "high_res_feats_1": {0: "batch_size"},
+                         "image_embed": {0: "batch_size"},
+                     })
+    
+    # Export decoder
+    print("\nExporting decoder...")
+    image_embed = torch.randn(1, 256, 64, 64).cpu()
+    high_res_feats_0 = torch.randn(1, 32, 256, 256).cpu()
+    high_res_feats_1 = torch.randn(1, 64, 128, 128).cpu()
+    
+    sam2_decoder = SAM2ImageDecoder(sam2_model, multimask_output=False).cpu()
+    
+    embed_size = (sam2_model.image_size // sam2_model.backbone_stride, 
+                 sam2_model.image_size // sam2_model.backbone_stride)
+    mask_input_size = [4 * x for x in embed_size]
+    
+    point_coords = torch.randint(low=0, high=1024, size=(10, 2, 2), dtype=torch.float)
+    point_labels = torch.randint(low=0, high=1, size=(10, 2), dtype=torch.float)
+    mask_input = torch.randn(10, 1, *mask_input_size, dtype=torch.float)
+    has_mask_input = torch.tensor([1], dtype=torch.float)
+    
+    torch.onnx.export(sam2_decoder,
+                     (image_embed, high_res_feats_0, high_res_feats_1, 
+                      point_coords, point_labels, mask_input, has_mask_input),
+                     f"{args.output_dir}/{args.model_type}_decoder.onnx",
+                     export_params=True,
+                     opset_version=16,
+                     do_constant_folding=True,
+                     input_names=['image_embed', 'high_res_feats_0', 'high_res_feats_1', 
+                                'point_coords', 'point_labels', 'mask_input', 'has_mask_input'],
+                     output_names=['masks', 'iou_predictions'],
+                     dynamic_axes={
+                         "point_coords": {0: "num_labels"},
+                         "point_labels": {0: "num_labels"},
+                         "mask_input": {0: "num_labels"}
+                     })
+    
+    print(f"\nExport completed! Models saved to {args.output_dir}/")
+
+if __name__ == '__main__':
+    main() 
