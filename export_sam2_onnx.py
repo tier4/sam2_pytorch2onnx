@@ -16,7 +16,7 @@
 import argparse
 import torch
 from torch import nn
-from typing import Optional, Tuple, Any, Dict
+from typing import Any, Dict, Tuple
 from sam2.modeling.sam2_base import SAM2Base
 from sam2.build_sam import build_sam2
 import os
@@ -33,15 +33,25 @@ MODEL_CONFIGS: Dict[str, str] = {
     "sam2.1_hiera_large": "configs/sam2.1/sam2.1_hiera_l.yaml"
 }
 
-class SAM2ImageEncoder(nn.Module):
+class SAM2Encoder(nn.Module):
+    """Encoder module for SAM2 model that processes input images into feature maps."""
+    
     def __init__(self, sam_model: SAM2Base) -> None:
         super().__init__()
         self.model = sam_model
         self.image_encoder = sam_model.image_encoder
         self.no_mem_embed = sam_model.no_mem_embed 
 
-    def forward(self, x: torch.Tensor) -> tuple[Any, Any, Any]:
-        backbone_out = self.image_encoder(x)
+    def forward(self, input_image: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Process input image through the encoder.
+        
+        Args:
+            input_image: Input image tensor of shape (B, 3, H, W)
+            
+        Returns:
+            Tuple of three feature maps at different resolutions
+        """
+        backbone_out = self.image_encoder(input_image)
         backbone_out["backbone_fpn"][0] = self.model.sam_mask_decoder.conv_s0(
             backbone_out["backbone_fpn"][0]
         )
@@ -52,28 +62,30 @@ class SAM2ImageEncoder(nn.Module):
         feature_maps = backbone_out["backbone_fpn"][-self.model.num_feature_levels:]
         vision_pos_embeds = backbone_out["vision_pos_enc"][-self.model.num_feature_levels:]
 
-        feat_sizes = [(x.shape[-2], x.shape[-1]) for x in vision_pos_embeds]
+        feature_map_sizes = [(x.shape[-2], x.shape[-1]) for x in vision_pos_embeds]
 
         vision_feats = [x.flatten(2).permute(2, 0, 1) for x in feature_maps]
         vision_pos_embeds = [x.flatten(2).permute(2, 0, 1) for x in vision_pos_embeds]
 
         vision_feats[-1] = vision_feats[-1] + self.no_mem_embed
 
-        feats = [feat.permute(1, 2, 0).reshape(x.shape[0], -1, *feat_size)
-                 for feat, feat_size in zip(vision_feats[::-1], feat_sizes[::-1])][::-1]
+        feature_maps = [feat.permute(1, 2, 0).reshape(input_image.shape[0], -1, *feat_size)
+                 for feat, feat_size in zip(vision_feats[::-1], feature_map_sizes[::-1])][::-1]
 
-        return feats[0], feats[1], feats[2]
+        return feature_maps[0], feature_maps[1], feature_maps[2]
 
-class SAM2ImageDecoder(nn.Module):
+class SAM2Decoder(nn.Module):
+    """Decoder module for SAM2 model that generates masks from image features and prompts."""
+    
     def __init__(
             self,
             sam_model: SAM2Base,
             multimask_output: bool
     ) -> None:
         super().__init__()
+        self.model = sam_model
         self.mask_decoder = sam_model.sam_mask_decoder
         self.prompt_encoder = sam_model.sam_prompt_encoder
-        self.model = sam_model
         self.multimask_output = multimask_output
 
     @torch.no_grad()
@@ -86,9 +98,23 @@ class SAM2ImageDecoder(nn.Module):
             point_labels: torch.Tensor,
             mask_input: torch.Tensor,
             has_mask_input: torch.Tensor,
-    ):
-        sparse_embedding = self._embed_points(point_coords, point_labels)
-        dense_embedding = self._embed_masks(mask_input, has_mask_input)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Generate masks from image features and prompts.
+        
+        Args:
+            image_embed: Image embeddings
+            high_res_feats_0: High resolution features at first scale
+            high_res_feats_1: High resolution features at second scale
+            point_coords: Point coordinates for prompts
+            point_labels: Point labels for prompts
+            mask_input: Input mask prompts
+            has_mask_input: Flag indicating if mask input is provided
+            
+        Returns:
+            Tuple of predicted masks and IoU predictions
+        """
+        sparse_embedding = self._encode_point_prompts(point_coords, point_labels)
+        dense_embedding = self._encode_mask_prompts(mask_input, has_mask_input)
 
         high_res_feats = [high_res_feats_0, high_res_feats_1]
 
@@ -109,7 +135,16 @@ class SAM2ImageDecoder(nn.Module):
 
         return masks, iou_predictions
 
-    def _embed_points(self, point_coords: torch.Tensor, point_labels: torch.Tensor) -> torch.Tensor:
+    def _encode_point_prompts(self, point_coords: torch.Tensor, point_labels: torch.Tensor) -> torch.Tensor:
+        """Encode point prompts into embeddings.
+        
+        Args:
+            point_coords: Point coordinates
+            point_labels: Point labels
+            
+        Returns:
+            Point prompt embeddings
+        """
         point_coords = point_coords + 0.5
 
         padding_point = torch.zeros((point_coords.shape[0], 1, 2), device=point_coords.device)
@@ -133,14 +168,23 @@ class SAM2ImageDecoder(nn.Module):
 
         return point_embedding
 
-    def _embed_masks(self, input_mask: torch.Tensor, has_mask_input: torch.Tensor) -> torch.Tensor:
+    def _encode_mask_prompts(self, input_mask: torch.Tensor, has_mask_input: torch.Tensor) -> torch.Tensor:
+        """Encode mask prompts into embeddings.
+        
+        Args:
+            input_mask: Input mask
+            has_mask_input: Flag indicating if mask input is provided
+            
+        Returns:
+            Mask prompt embeddings
+        """
         mask_embedding = has_mask_input * self.prompt_encoder.mask_downscaling(input_mask)
         mask_embedding = mask_embedding + (
                 1 - has_mask_input
         ) * self.prompt_encoder.no_mask_embed.weight.reshape(1, -1, 1, 1)
         return mask_embedding
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Export SAM2 model to ONNX format')
     parser.add_argument('model_type', type=str,
                       choices=list(MODEL_CONFIGS.keys()),
@@ -152,9 +196,12 @@ def parse_args():
     return parser.parse_args()
 
 def get_model_config(model_type: str) -> str:
+    if model_type not in MODEL_CONFIGS:
+        raise KeyError(f"Unknown model type: {model_type}. Available types: {list(MODEL_CONFIGS.keys())}")
     return MODEL_CONFIGS[model_type]
 
-def main():
+def main() -> None:
+    """Main function to export SAM2 model to ONNX format."""
     args = parse_args()
     
     # Create output directory if it doesn't exist
@@ -170,7 +217,7 @@ def main():
     # Export encoder
     print("\nExporting encoder...")
     img = torch.randn(1, 3, IMAGE_SIZE, IMAGE_SIZE).cpu()
-    sam2_encoder = SAM2ImageEncoder(sam2_model).cpu()
+    sam2_encoder = SAM2Encoder(sam2_model).cpu()
     
     torch.onnx.export(sam2_encoder,
                      img,
@@ -193,7 +240,7 @@ def main():
     high_res_feats_0 = torch.randn(1, 32, 256, 256).cpu()
     high_res_feats_1 = torch.randn(1, 64, 128, 128).cpu()
     
-    sam2_decoder = SAM2ImageDecoder(sam2_model, multimask_output=False).cpu()
+    sam2_decoder = SAM2Decoder(sam2_model, multimask_output=False).cpu()
     
     embed_size = (sam2_model.image_size // sam2_model.backbone_stride, 
                  sam2_model.image_size // sam2_model.backbone_stride)
