@@ -1,10 +1,37 @@
+# Copyright 2025 Tier IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 import argparse
 import torch
 from torch import nn
-from typing import Optional, Tuple, Any
+from typing import Optional, Tuple, Any, Dict
 from sam2.modeling.sam2_base import SAM2Base
 from sam2.build_sam import build_sam2
 import os
+
+# Constants
+IMAGE_SIZE = 1024
+DEFAULT_NUM_POINTS = 10
+
+# Model configurations
+MODEL_CONFIGS: Dict[str, str] = {
+    "sam2.1_hiera_tiny": "configs/sam2.1/sam2.1_hiera_t.yaml",
+    "sam2.1_hiera_small": "configs/sam2.1/sam2.1_hiera_s.yaml",
+    "sam2.1_hiera_base_plus": "configs/sam2.1/sam2.1_hiera_b+.yaml",
+    "sam2.1_hiera_large": "configs/sam2.1/sam2.1_hiera_l.yaml"
+}
 
 class SAM2ImageEncoder(nn.Module):
     def __init__(self, sam_model: SAM2Base) -> None:
@@ -61,7 +88,6 @@ class SAM2ImageDecoder(nn.Module):
             has_mask_input: torch.Tensor,
     ):
         sparse_embedding = self._embed_points(point_coords, point_labels)
-        self.sparse_embedding = sparse_embedding
         dense_embedding = self._embed_masks(mask_input, has_mask_input)
 
         high_res_feats = [high_res_feats_0, high_res_feats_1]
@@ -91,8 +117,8 @@ class SAM2ImageDecoder(nn.Module):
         point_coords = torch.cat([point_coords, padding_point], dim=1)
         point_labels = torch.cat([point_labels, padding_label], dim=1)
 
-        point_coords[:, :, 0] = point_coords[:, :, 0] / self.model.image_size
-        point_coords[:, :, 1] = point_coords[:, :, 1] / self.model.image_size
+        # Normalize coordinates
+        point_coords = point_coords / self.model.image_size
 
         point_embedding = self.prompt_encoder.pe_layer._pe_encoding(point_coords)
         point_labels = point_labels.unsqueeze(-1).expand_as(point_embedding)
@@ -117,8 +143,7 @@ class SAM2ImageDecoder(nn.Module):
 def parse_args():
     parser = argparse.ArgumentParser(description='Export SAM2 model to ONNX format')
     parser.add_argument('model_type', type=str,
-                      choices=['sam2.1_hiera_tiny', 'sam2.1_hiera_small', 
-                              'sam2.1_hiera_large', 'sam2.1_hiera_base_plus'],
+                      choices=list(MODEL_CONFIGS.keys()),
                       help='Type of SAM2 model to export')
     parser.add_argument('checkpoint', type=str,
                       help='Path to the model checkpoint')
@@ -126,15 +151,8 @@ def parse_args():
                       help='Directory to save exported ONNX models (default: ./output)')
     return parser.parse_args()
 
-def get_model_config(model_type):
-    if model_type == "sam2.1_hiera_tiny":
-        return "configs/sam2.1/sam2.1_hiera_t.yaml"
-    elif model_type == "sam2.1_hiera_small":
-        return "configs/sam2.1/sam2.1_hiera_s.yaml"
-    elif model_type == "sam2.1_hiera_base_plus":
-        return "configs/sam2.1/sam2.1_hiera_b+.yaml"
-    else:
-        return "configs/sam2.1/sam2.1_hiera_l.yaml"
+def get_model_config(model_type: str) -> str:
+    return MODEL_CONFIGS[model_type]
 
 def main():
     args = parse_args()
@@ -151,7 +169,7 @@ def main():
     
     # Export encoder
     print("\nExporting encoder...")
-    img = torch.randn(1, 3, 1024, 1024).cpu()
+    img = torch.randn(1, 3, IMAGE_SIZE, IMAGE_SIZE).cpu()
     sam2_encoder = SAM2ImageEncoder(sam2_model).cpu()
     
     torch.onnx.export(sam2_encoder,
@@ -181,9 +199,9 @@ def main():
                  sam2_model.image_size // sam2_model.backbone_stride)
     mask_input_size = [4 * x for x in embed_size]
     
-    point_coords = torch.randint(low=0, high=1024, size=(10, 2, 2), dtype=torch.float)
-    point_labels = torch.randint(low=0, high=1, size=(10, 2), dtype=torch.float)
-    mask_input = torch.randn(10, 1, *mask_input_size, dtype=torch.float)
+    point_coords = torch.randint(low=0, high=IMAGE_SIZE, size=(DEFAULT_NUM_POINTS, 2, 2), dtype=torch.float)
+    point_labels = torch.randint(low=0, high=1, size=(DEFAULT_NUM_POINTS, 2), dtype=torch.float)
+    mask_input = torch.randn(DEFAULT_NUM_POINTS, 1, *mask_input_size, dtype=torch.float)
     has_mask_input = torch.tensor([1], dtype=torch.float)
     
     torch.onnx.export(sam2_decoder,
